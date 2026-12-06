@@ -29,7 +29,7 @@ DAILY_BASE_POINTS = 20
 DAILY_TOP_LIMIT = 10
 
 # --- Фичи ---
-MODERATION_MODE = os.getenv("MODERATION_MODE", "1") == "1"
+MODERATION_MODE = os.getenv("MODERATION_MODE", "false").lower() == "true"
 LLM_VERIFY = os.getenv("LLM_VERIFY", "False") == "False"
 AUTO_DIFFICULTY = True
 

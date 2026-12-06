@@ -1,410 +1,342 @@
-from datetime import date
+import random
+from datetime import datetime, timedelta
+from aiogram import Router, types, F
+from aiogram.filters import Command
 
-from aiogram import Router, F, Bot
-from aiogram.types import Message, CallbackQuery, BufferedInputFile
-from aiogram.filters import CommandStart
-from rapidfuzz import fuzz
-
-from config import (
-    POINTS_CORRECT, DUEL_WIN_POINTS, DUEL_LOSE_POINTS,
-    DAILY_FIRST_BONUS, DAILY_BASE_POINTS, DAILY_TOP_LIMIT,
-)
+from config import ADMIN_ID
 from database import (
-    get_or_create_user, get_random_riddle, get_user,
-    mark_solved_and_reward, update_streak, get_top,
-    normalize_text, count_riddles,
-    get_duel_by_id, finish_duel, add_points, get_duel_stats,
-    try_daily_solve, daily_leaderboard, daily_solved_count,
-    get_riddle_by_id,
+    get_random_riddle, get_riddle_by_id, add_points, mark_solved_and_reward,
+    get_or_create_user, get_user, get_top, count_riddles, count_by_category,
+    get_or_create_daily, try_daily_solve, daily_leaderboard, daily_solved_count,
+    add_favorite, remove_favorite, get_favorites, get_user_achievements,
+    get_preferred_difficulty, create_duel, finish_duel
 )
 from keyboards import (
-    main_menu, categories_menu, riddle_actions, back_to_menu,
-    duel_menu, daily_menu,
+    main_menu, back_to_menu, riddle_actions, categories_menu, 
+    duel_menu, daily_menu, favorites_menu
 )
-from puzzles import make_puzzle, check_puzzle
-from duels import (
-    join_queue, leave_queue, start_duel, is_in_duel,
-    clear_duel, active_duels,
-)
-from daily import get_today_challenge
 
 router = Router()
+active = {}       
+cat_cache = {}    
+duel_queue = []   
+active_duels = {} 
+active_puzzles = {} 
 
-# user_id -> {"type": "riddle"/"puzzle"/"daily", ...}
-active = {}
+def get_active_daily_date():
+    msk_now = datetime.utcnow() + timedelta(hours=3)
+    if msk_now.hour < 13:
+        return (msk_now - timedelta(days=1)).strftime("%Y-%m-%d")
+    else:
+        return msk_now.strftime("%Y-%m-%d")
 
-
-# ==================== /start ====================
-@router.message(CommandStart())
-async def cmd_start(message: Message):
+# --- БАЗОВЫЕ КОМАНДЫ ---
+@router.message(Command("start"))
+async def cmd_start(message: types.Message):
     await get_or_create_user(message.from_user.id, message.from_user.username)
-    total = await count_riddles()
+    count = await count_riddles()
     await message.answer(
-        f"Привет! Я бот-загадочник 🧠\n"
-        f"В базе уже {total} загадок.\n\n"
-        f"Решай, собирай очки и поднимайся в топе.",
+        f"Привет! Я бот-загадочник. 🧩\nВ базе уже {count} загадок.\n\nРешай, собирай очки и поднимайся в топе.",
         reply_markup=main_menu()
     )
 
-
-# ==================== Меню ====================
-@router.callback_query(F.data == "back")
-async def go_back(cb: CallbackQuery):
+@router.callback_query(F.data == "menu")
+async def back_to_main(cb: types.CallbackQuery):
+    active.pop(cb.from_user.id, None)
+    active_puzzles.pop(cb.from_user.id, None)
     await cb.message.edit_text("Главное меню:", reply_markup=main_menu())
 
-
-@router.callback_query(F.data == "categories")
-async def show_categories(cb: CallbackQuery):
-    await cb.message.edit_text("Выбери категорию:", reply_markup=categories_menu())
-
-
-@router.callback_query(F.data == "profile")
-async def show_profile(cb: CallbackQuery):
-    row = await get_user(cb.from_user.id)
-    points, streak, solved = row if row else (0, 0, 0)
-    wins, total = await get_duel_stats(cb.from_user.id)
-    await cb.message.edit_text(
-        f"👤 <b>Профиль</b>\n\n"
-        f"⭐ Очки: <b>{points}</b>\n"
-        f"🔥 Стрик: <b>{streak}</b>\n"
-        f"✅ Решено: <b>{solved}</b>\n"
-        f"⚔️ Дуэли: <b>{wins}</b> побед из <b>{total}</b>",
-        reply_markup=back_to_menu()
-    )
-
-
-@router.callback_query(F.data == "top")
-async def show_top(cb: CallbackQuery):
-    rows = await get_top(10)
-    text = "🏆 <b>Топ-10</b>\n\n"
-    if not rows:
-        text += "Пока пусто."
-    for i, (name, pts) in enumerate(rows, 1):
-        text += f"{i}. @{name or 'аноним'} — {pts}\n"
-    await cb.message.edit_text(text, reply_markup=back_to_menu())
-
-
-# ==================== Обычные загадки ====================
-@router.callback_query(F.data == "random")
-async def send_random(cb: CallbackQuery):
+# --- ЗАГАДКИ ---
+@router.callback_query(F.data == "random_riddle")
+async def send_random(cb: types.CallbackQuery):
     await _send_riddle(cb, category=None)
 
+@router.callback_query(F.data.startswith("cat_"))
+async def send_by_category(cb: types.CallbackQuery):
+    short_id = cb.data.replace("cat_", "")
+    cat_name = cat_cache.get(short_id)
+    if not cat_name:
+        await cb.answer("Категория устарела. Нажмите «Категории» заново.", show_alert=True)
+        return
+    await _send_riddle(cb, category=cat_name)
 
-@router.callback_query(F.data.startswith("cat:"))
-async def send_by_category(cb: CallbackQuery):
-    category = cb.data.split(":", 1)[1]
-    await _send_riddle(cb, category=category)
+@router.callback_query(F.data == "skip_riddle")
+async def skip_riddle(cb: types.CallbackQuery):
+    user_id = cb.from_user.id
+    cat = active.get(user_id, {}).get("category")
+    await _send_riddle(cb, category=cat)
 
+async def _send_riddle(cb: types.CallbackQuery, category=None):
+    user_id = cb.from_user.id
+    diff = await get_preferred_difficulty(user_id)
+    
+    current_id = active.get(user_id, {}).get("id")
+    exclude_list = [current_id] if current_id else []
 
-async def _send_riddle(cb: CallbackQuery, category):
-    row = await get_random_riddle(category=category)
+    row = await get_random_riddle(category=category, exclude_ids=exclude_list, difficulty=diff)
+    
     if not row:
-        await cb.message.edit_text(
-            "Загадок в этой категории пока нет 😔",
-            reply_markup=back_to_menu()
-        )
+        await cb.message.edit_text("Загадок в этой категории пока нет 😔", reply_markup=back_to_menu())
         return
 
-    rid, text, answer, alt, cat = row
-    active[cb.from_user.id] = {
-        "type": "riddle",
-        "id": rid,
-        "answer": answer,
-        "alt": alt or "",
+    rid, text, answer = row[0], row[1], row[2]
+    alt = row[5] if len(row) > 5 else ""
+    cat = row[6] if len(row) > 6 else "Разное"
+
+    active[user_id] = {
+        "type": "riddle", "id": rid, "answer": answer, 
+        "alt": alt or "", "text": text, "category": category
     }
 
-    await cb.message.edit_text(
-        f"🧩 <b>{cat}</b>\n\n{text}\n\n<i>Напиши ответ сообщением.</i>",
-        reply_markup=riddle_actions(rid)
-    )
+    await cb.message.edit_text(f"📂 Категория: {cat}\n\n❓ {text}", reply_markup=riddle_actions(rid))
 
-
-# ==================== Обработка ответов ====================
-@router.message(F.text)
-async def check_answer(message: Message, bot: Bot):
-    user_id = message.from_user.id
-
-    # 1) Дуэль?
-    if is_in_duel(user_id):
-        await _handle_duel_answer(message, bot)
-        return
-
-    state = active.get(user_id)
-    if not state:
-        await message.answer("Сначала выбери загадку 👇", reply_markup=main_menu())
-        return
-
-    # 2) Пазл
-    if state["type"] == "puzzle":
-        correct = [int(x) for x in state["answer"].split()]
-        if check_puzzle(message.text, correct):
-            active.pop(user_id, None)
-            await message.answer("✅ Пазл собран! Молодец 🎉", reply_markup=main_menu())
-        else:
-            await message.answer("❌ Порядок неверный. Попробуй ещё.")
-        return
-
-    # 3) Обычная или daily
-    rid = state["id"]
-    answer = state["answer"]
-    alt = state["alt"]
-    variants = [answer] + [a for a in alt.split("|") if a]
-    user_norm = normalize_text(message.text)
-    is_correct = any(
-        fuzz.ratio(user_norm, normalize_text(v)) >= 85 for v in variants
-    )
-
-    if not is_correct:
-        await message.answer("❌ Не то. Попробуй ещё или нажми «Сдаюсь».")
-        return
-
-    if state["type"] == "daily":
-        today = state["date"]
-        position = await try_daily_solve(today, user_id)
-        active.pop(user_id, None)
-        if position is None:
-            await message.answer("Ты уже решил сегодняшний челлендж 😉",
-                                 reply_markup=main_menu())
-            return
-        points = DAILY_FIRST_BONUS if position == 1 else DAILY_BASE_POINTS
-        await add_points(user_id, points)
-        medal = "🥇" if position == 1 else "🎖"
-        await message.answer(
-            f"✅ <b>Верно!</b>\n"
-            f"{medal} Ты #{position} сегодня\n"
-            f"+{points} очков",
-            reply_markup=main_menu()
-        )
-        return
-
-    # Обычная
-    rewarded = await mark_solved_and_reward(user_id, rid, POINTS_CORRECT)
-    if not rewarded:
-        active.pop(user_id, None)
-        await message.answer("Ты уже решал эту загадку 😉", reply_markup=main_menu())
-        return
-
-    today = date.today().isoformat()
-    streak = await update_streak(user_id, today)
-    active.pop(user_id, None)
-
-    await message.answer(
-        f"✅ <b>Верно!</b>\n+{POINTS_CORRECT} очков\n🔥 Стрик: {streak}",
-        reply_markup=main_menu()
-    )
-
-
-async def _handle_duel_answer(message: Message, bot: Bot):
-    user_id = message.from_user.id
-    duel_id = active_duels.get(user_id)
-    if not duel_id:
-        return
-
-    duel = await get_duel_by_id(duel_id)
-    if not duel or duel[5] != "active":
-        clear_duel(duel_id)
-        return
-
-    _, p1, p2, rid, _, _, chat_id = duel
-    opponent = p2 if user_id == p1 else p1
-
+# --- ПОДСКАЗКИ И ИЗБРАННОЕ ---
+@router.callback_query(F.data.startswith("hint_"))
+async def show_hint(cb: types.CallbackQuery):
+    rid = int(cb.data.replace("hint_", ""))
     riddle = await get_riddle_by_id(rid)
     if not riddle:
+        await cb.answer("Загадка не найдена.", show_alert=True)
         return
-    _, text, answer, alt, _ = riddle
-
-    variants = [answer] + [a for a in (alt or "").split("|") if a]
-    user_norm = normalize_text(message.text)
-    is_correct = any(
-        fuzz.ratio(user_norm, normalize_text(v)) >= 85 for v in variants
-    )
-
-    if not is_correct:
-        await message.answer("❌ Не то. Соперник может успеть первым!")
-        return
-
-    await finish_duel(duel_id, winner=user_id)
-    await add_points(user_id, DUEL_WIN_POINTS)
-    await add_points(opponent, DUEL_LOSE_POINTS)
-    clear_duel(duel_id)
-
-    await message.answer(
-        f"🏆 <b>Ты победил в дуэли!</b>\n+{DUEL_WIN_POINTS} очков",
-        reply_markup=main_menu()
-    )
-    try:
-        await bot.send_message(
-            opponent,
-            f"😔 Соперник оказался быстрее. +{DUEL_LOSE_POINTS} за участие.",
-            reply_markup=main_menu()
-        )
-    except Exception:
-        pass
-
-
-# ==================== Сдаюсь / Подсказка ====================
-@router.callback_query(F.data.startswith("give_up:"))
-async def give_up(cb: CallbackQuery):
-    state = active.get(cb.from_user.id)
-    if not state or state["type"] != "riddle":
-        await cb.answer("Загадка уже закрыта")
-        return
-    answer = state["answer"]
-    active.pop(cb.from_user.id, None)
-    await cb.message.edit_text(
-        f"Правильный ответ: <b>{answer}</b>",
-        reply_markup=main_menu()
-    )
-
-
-@router.callback_query(F.data.startswith("hint:"))
-async def hint(cb: CallbackQuery):
-    state = active.get(cb.from_user.id)
-    if not state or state["type"] != "riddle":
-        await cb.answer("Нет активной загадки")
-        return
-    answer = state["answer"]
-    first = answer[0].upper()
-    await cb.answer(f"Подсказка: ответ начинается на «{first}»", show_alert=True)
-
-
-# ==================== Пазл ====================
-@router.callback_query(F.data == "puzzle")
-async def send_puzzle(cb: CallbackQuery):
-    try:
-        with open("data/sample.jpg", "rb") as f:
-            img_bytes = f.read()
-    except FileNotFoundError:
-        await cb.answer("Картинка не найдена", show_alert=True)
-        return
-
-    puzzle_bytes, correct = make_puzzle(img_bytes, grid=3)
-    active[cb.from_user.id] = {
-        "type": "puzzle",
-        "id": -1,
-        "answer": " ".join(map(str, correct)),
-        "alt": "",
-    }
-
-    await cb.message.answer_photo(
-        BufferedInputFile(puzzle_bytes, filename="puzzle.jpg"),
-        caption=(
-            "🧩 <b>Собери пазл!</b>\n\n"
-            "На каждом куске — номер. Напиши, в каком порядке они должны "
-            "стоять (например: <code>1 2 3 4 5 6 7 8 9</code>)."
-        )
-    )
-
-
-# ==================== ДУЭЛИ ====================
-@router.callback_query(F.data == "duel")
-async def duel_entry(cb: CallbackQuery):
-    wins, total = await get_duel_stats(cb.from_user.id)
-    text = (
-        f"⚔️ <b>Дуэли</b>\n\n"
-        f"Победы: <b>{wins}</b> / {total}\n\n"
-        f"Нажми «Найти соперника» — я подберу противника.\n"
-        f"Победитель получает <b>+{DUEL_WIN_POINTS}</b>, "
-        f"проигравший — <b>+{DUEL_LOSE_POINTS}</b>."
-    )
-    await cb.message.edit_text(text, reply_markup=duel_menu())
-
-
-@router.callback_query(F.data == "duel_find")
-async def duel_find(cb: CallbackQuery, bot: Bot):
-    user_id = cb.from_user.id
-
-    if is_in_duel(user_id):
-        await cb.answer("Ты уже в дуэли", show_alert=True)
-        return
-
-    opponent = await join_queue(user_id)
-
-    if opponent is None:
-        await cb.message.edit_text(
-            "🔍 Ищу соперника...\n"
-            "Как только кто-то нажмёт «Найти соперника» — начнём.",
-            reply_markup=duel_menu()
-        )
-        return
-
-    duel_id, riddle = await start_duel(opponent, user_id, cb.message.chat.id)
-    if not duel_id:
-        await cb.message.edit_text("В базе нет загадок 😔", reply_markup=back_to_menu())
-        return
-
-    rid, text, answer, alt, cat = riddle
-    msg = (
-        f"⚔️ <b>Дуэль началась!</b>\n\n"
-        f"🧩 <b>{cat}</b>\n\n{text}\n\n"
-        f"<i>Кто первый напишет правильный ответ — победил.</i>"
-    )
-    await cb.message.edit_text(msg)
-    try:
-        await bot.send_message(opponent, msg)
-    except Exception:
-        pass
-
-
-@router.callback_query(F.data == "duel_leave")
-async def duel_leave(cb: CallbackQuery):
-    left = await leave_queue(cb.from_user.id)
-    if left:
-        await cb.answer("Ты вышел из очереди", show_alert=True)
+    hint = riddle[4] if len(riddle) > 4 else ""
+    solution = riddle[3] if len(riddle) > 3 else ""
+    hint_text = hint or solution
+    if hint_text:
+        await cb.answer(f"💡 Подсказка: {hint_text}", show_alert=True)
     else:
-        await cb.answer("Тебя нет в очереди", show_alert=True)
-    await cb.message.edit_text("Главное меню:", reply_markup=main_menu())
+        await cb.answer("💡 Подсказок нет. Думайте!", show_alert=True)
 
+@router.callback_query(F.data.startswith("fav_"))
+async def add_to_fav(cb: types.CallbackQuery):
+    rid = int(cb.data.replace("fav_", ""))
+    try:
+        await add_favorite(cb.from_user.id, rid)
+        await cb.answer("⭐ Загадка добавлена в избранное!", show_alert=True)
+    except Exception:
+        await cb.answer("Вы уже добавили эту загадку.", show_alert=True)
 
-# ==================== ЕЖЕДНЕВНЫЙ ЧЕЛЛЕНДЖ ====================
+@router.callback_query(F.data == "favorites")
+async def show_favorites(cb: types.CallbackQuery):
+    favs = await get_favorites(cb.from_user.id)
+    if not favs:
+        await cb.message.edit_text("У вас пока нет избранных загадок.", reply_markup=back_to_menu())
+        return
+    text = "⭐ <b>Ваши избранные:</b>\n\n"
+    for i, fav in enumerate(favs, 1):
+        t = fav[1] if isinstance(fav, (tuple, list)) else fav.get('text', 'Загадка')
+        text += f"{i}. {t[:50]}...\n"
+    await cb.message.edit_text(text, parse_mode="HTML", reply_markup=favorites_menu())
+
+# --- КАТЕГОРИИ, ПРОФИЛЬ, ТОП ---
+@router.callback_query(F.data == "categories")
+async def show_categories(cb: types.CallbackQuery):
+    cats = await count_by_category()
+    cat_cache.clear()
+    for i, (cat_name, count) in enumerate(cats):
+        cat_cache[str(i)] = cat_name
+    await cb.message.edit_text("Выберите категорию:", reply_markup=categories_menu(cats))
+
+@router.callback_query(F.data == "profile")
+async def show_profile(cb: types.CallbackQuery):
+    user = await get_user(cb.from_user.id)
+    achievements = await get_user_achievements(cb.from_user.id)
+    if not user:
+        await get_or_create_user(cb.from_user.id, cb.from_user.username)
+        user = await get_user(cb.from_user.id)
+
+    if isinstance(user, dict):
+        points, streak, solved = user.get('points', 0), user.get('streak', 0), user.get('solved_count', 0)
+    else:
+        points = user[2] if len(user) > 2 else 0
+        streak = user[3] if len(user) > 3 else 0
+        solved = user[4] if len(user) > 4 else 0
+
+    text = f"👤 <b>Профиль</b>\nИмя: {cb.from_user.full_name}\nОчки: {points}\nРешено: {solved}\nСерия: {streak} 🔥\n\n"
+    text += f"🏆 Достижения: {len(achievements)} шт." if achievements else "Достижений пока нет."
+    await cb.message.edit_text(text, parse_mode="HTML", reply_markup=back_to_menu())
+
+@router.callback_query(F.data == "top")
+async def show_top(cb: types.CallbackQuery):
+    top_users = await get_top(10)
+    if not top_users:
+        await cb.message.edit_text("Топ пока пуст. Решите первую загадку!", reply_markup=back_to_menu())
+        return
+    text = "🏆 <b>Топ-10 игроков:</b>\n\n"
+    for i, user_data in enumerate(top_users, 1):
+        if isinstance(user_data, dict):
+            username, points = user_data.get('username', 'Аноним'), user_data.get('points', 0)
+        else:
+            username = user_data[0] if len(user_data) > 0 else 'Аноним'
+            points = user_data[1] if len(user_data) > 1 else 0
+        name = f"@{username}" if username else "Аноним"
+        text += f"{i}. {name} — {points} очков\n"
+    await cb.message.edit_text(text, parse_mode="HTML", reply_markup=back_to_menu())
+
+# --- ЧЕЛЛЕНДЖ ---
 @router.callback_query(F.data == "daily")
-async def daily_entry(cb: CallbackQuery):
-    today, riddle = await get_today_challenge()
-    if not riddle:
-        await cb.message.edit_text("Загадок пока нет 😔", reply_markup=back_to_menu())
+async def daily_challenge(cb: types.CallbackQuery):
+    active_date = get_active_daily_date()
+    daily_data = await get_or_create_daily(active_date)
+    
+    if not daily_data:
+        await cb.message.edit_text("Ошибка создания челленджа.", reply_markup=back_to_menu())
         return
 
-    count = await daily_solved_count(today)
-    text = (
-        f"🎯 <b>Челлендж на {today}</b>\n\n"
-        f"Уже решили: <b>{count}</b> чел.\n"
-        f"Первый получает <b>+{DAILY_FIRST_BONUS}</b>, "
-        f"остальные — <b>+{DAILY_BASE_POINTS}</b>.\n\n"
-        f"Жми «Решить», когда готов."
-    )
-    await cb.message.edit_text(text, reply_markup=daily_menu())
-
-
-@router.callback_query(F.data == "daily_solve")
-async def daily_solve(cb: CallbackQuery):
-    today, riddle = await get_today_challenge()
-    if not riddle:
-        await cb.answer("Нет загадки на сегодня", show_alert=True)
-        return
-
-    rid, text, answer, alt, cat = riddle
-    active[cb.from_user.id] = {
-        "type": "daily",
-        "id": rid,
-        "answer": answer,
-        "alt": alt or "",
-        "date": today,
-    }
-    await cb.message.edit_text(
-        f"🎯 <b>Челлендж дня</b>\n\n{text}\n\n<i>Напиши ответ сообщением.</i>",
-        reply_markup=back_to_menu()
-    )
-
-
-@router.callback_query(F.data == "daily_top")
-async def daily_top(cb: CallbackQuery):
-    today, _ = await get_today_challenge()
-    rows = await daily_leaderboard(today, DAILY_TOP_LIMIT)
-    text = f"🏆 <b>Лидерборд {today}</b>\n\n"
-    if not rows:
-        text += "Пока никто не решил. Будь первым!"
+    if isinstance(daily_data, int):
+        riddle = await get_riddle_by_id(daily_data)
+        if not riddle:
+            await cb.message.edit_text("Загадка дня не найдена.", reply_markup=back_to_menu())
+            return
+        rid, text, answer = riddle[0], riddle[1], riddle[2]
+        alt = riddle[5] if len(riddle) > 5 else ""
+    elif isinstance(daily_data, (tuple, list)):
+        rid, text, answer = daily_data[0], daily_data[1], daily_data[2]
+        alt = daily_data[5] if len(daily_data) > 5 else ""
     else:
-        for i, (name, pos, _ts) in enumerate(rows, 1):
-            medal = "🥇" if pos == 1 else "🥈" if pos == 2 else "🥉" if pos == 3 else "▪️"
-            text += f"{medal} #{pos} @{name or 'аноним'}\n"
-    await cb.message.edit_text(text, reply_markup=back_to_menu())
+        rid, text, answer, alt = daily_data.get('id'), daily_data.get('text'), daily_data.get('answer'), daily_data.get('alt_answers', '')
+
+    active[cb.from_user.id] = {"type": "daily", "id": rid, "answer": answer, "alt": alt or "", "text": text, "date": active_date}
+    
+    solved = await daily_solved_count(active_date)
+    await cb.message.edit_text(
+        f"🔥 <b>Загадка дня</b> (от {active_date})\n\n❓ {text}\n\nУже решили: {solved} чел.\n<i>Следующая загадка появится в 13:00 МСК.</i>", 
+        parse_mode="HTML", reply_markup=daily_menu()
+    )
+
+# --- ЛИДЕРЫ ДНЯ (Исправлено) ---
+@router.callback_query(F.data == "daily_top")
+async def show_daily_top(cb: types.CallbackQuery):
+    active_date = get_active_daily_date()
+    try:
+        top = await daily_leaderboard(active_date, limit=10)
+    except Exception:
+        top = None
+        
+    if not top:
+        await cb.message.edit_text("Сегодня еще никто не решил челлендж.", reply_markup=daily_menu())
+        return
+    
+    text = f"🏆 <b>Лидеры за {active_date}:</b>\n\n"
+    for i, u in enumerate(top, 1):
+        name = u[0] if isinstance(u, (tuple, list)) else u.get('username', 'Аноним')
+        text += f"{i}. @{name}\n"
+    await cb.message.edit_text(text, parse_mode="HTML", reply_markup=daily_menu())
+
+# --- ДУЭЛИ ---
+@router.callback_query(F.data == "duel")
+async def duel_menu_handler(cb: types.CallbackQuery):
+    await cb.message.edit_text("⚔️ <b>Дуэли 1 на 1</b>\n\nСразись с другим игроком! Кто первый ответит — победит и получит +50 очков.", parse_mode="HTML", reply_markup=duel_menu())
+
+@router.callback_query(F.data == "duel_search")
+async def search_duel(cb: types.CallbackQuery):
+    user_id = cb.from_user.id
+    if user_id in duel_queue:
+        await cb.answer("Вы уже в очереди! Ждите...", show_alert=True)
+        return
+    if not duel_queue:
+        duel_queue.append(user_id)
+        await cb.message.edit_text("🔍 Ищем соперника... Подождите.", reply_markup=back_to_menu())
+        return
+
+    opponent_id = duel_queue.pop(0)
+    if opponent_id == user_id:
+        await cb.answer("Нельзя играть самим с собой.", show_alert=True)
+        return
+
+    row = await get_random_riddle()
+    if not row:
+        await cb.message.edit_text("Нет загадок для дуэли!", reply_markup=back_to_menu())
+        return
+
+    rid, text, answer = row[0], row[1], row[2]
+    alt = row[5] if len(row) > 5 else ""
+    active_duels[user_id] = {"opponent": opponent_id, "answer": answer, "alt": alt or "", "rid": rid}
+    active_duels[opponent_id] = {"opponent": user_id, "answer": answer, "alt": alt or "", "rid": rid}
+
+    text_msg = f"⚔️ <b>Соперник найден!</b>\nКто быстрее ответит, тот и победит!\n\n❓ {text}"
+    try:
+        await cb.bot.send_message(opponent_id, text_msg, parse_mode="HTML")
+        await cb.message.edit_text(text_msg, parse_mode="HTML", reply_markup=back_to_menu())
+    except Exception:
+        await cb.message.edit_text("Не удалось связаться с соперником.", reply_markup=back_to_menu())
+
+# --- ПАЗЛ ---
+@router.callback_query(F.data == "puzzle")
+async def start_puzzle(cb: types.CallbackQuery):
+    PUZZLE_WORDS = ["ЗАГАДКА", "ИНТЕРНЕТ", "ТЕЛЕГРАМ", "ПРОГРАММА", "КОМПЬЮТЕР", "БИБЛИОТЕКА"]
+    word = random.choice(PUZZLE_WORDS)
+    scrambled = "".join(random.sample(word, len(word)))
+    active_puzzles[cb.from_user.id] = word
+    await cb.message.edit_text(f"🧩 <b>Анаграмма</b>\n\nОтгадайте слово:\n\n👉 <b>{scrambled}</b> 👈\n\nНапишите ответ в чат! (+15 очков)", parse_mode="HTML", reply_markup=back_to_menu())
+
+# --- ОБРАБОТКА ТЕКСТОВЫХ ОТВЕТОВ ---
+@router.message(F.text)
+async def handle_answer(message: types.Message):
+    user_id = message.from_user.id
+    text = message.text.lower().strip()
+
+    # 1. ДУЭЛЬ
+    if user_id in active_duels:
+        duel = active_duels[user_id]
+        if text == str(duel["answer"]).lower() or (duel["alt"] and text == str(duel["alt"]).lower()):
+            await add_points(user_id, 50)
+            try:
+                duel_id = await create_duel(user_id, duel["opponent"], duel["rid"], message.chat.id)
+                await finish_duel(duel_id, user_id)
+            except Exception: pass
+            
+            await message.answer("🏆 <b>Вы победили в дуэли!</b> +50 очков.", parse_mode="HTML")
+            try:
+                await message.bot.send_message(duel["opponent"], "❌ Вы проиграли дуэль.", reply_markup=main_menu())
+            except Exception: pass
+            
+            active_duels.pop(user_id, None)
+            active_duels.pop(duel["opponent"], None)
+        else:
+            await message.answer("❌ Неправильно. Попробуйте еще раз!")
+        return
+
+    # 2. ПАЗЛ
+    if user_id in active_puzzles:
+        if text == active_puzzles[user_id].lower():
+            await add_points(user_id, 15)
+            await message.answer("✅ <b>Пазл собран!</b> +15 очков.", parse_mode="HTML")
+            active_puzzles.pop(user_id, None)
+            await message.answer("В меню:", reply_markup=main_menu())
+        else:
+            await message.answer("❌ Неправильно. Попробуйте еще раз!")
+        return
+
+    # 3. ЗАГАДКА / ЧЕЛЛЕНДЖ
+    if user_id in active and active[user_id].get("type") in ("riddle", "daily"):
+        user_data = active[user_id]
+        
+        if text == str(user_data["answer"]).lower() or (user_data["alt"] and text == str(user_data["alt"]).lower()):
+            if user_data["type"] == "riddle":
+                await message.answer("✅ <b>Правильно!</b> +10 очков.", parse_mode="HTML")
+                await mark_solved_and_reward(user_id, user_data["id"], 10)
+            else:
+                active_date = user_data.get("date", get_active_daily_date())
+                try:
+                    is_first_time = await try_daily_solve(active_date, user_id)
+                except Exception as e:
+                    print(f"DB Error: {e}")
+                    is_first_time = True 
+                
+                if is_first_time:
+                    await message.answer("✅ <b>Правильно!</b> +15 очков за челлендж.", parse_mode="HTML")
+                    await add_points(user_id, 15)
+                else:
+                    await message.answer("✅ Верно! Но вы <b>уже решали</b> эту загадку дня. Очки не начислены. Ждите обновления в 13:00 МСК.", parse_mode="HTML")
+            
+            active.pop(user_id, None)
+            await message.answer("Хочешь еще?", reply_markup=main_menu())
+        else:
+            await message.answer("❌ Неправильно. Попробуй еще раз!")
+        return
+
+    # 4. ЕСЛИ НЕТ АКТИВНОЙ ЗАГАДКИ (Защита от игнора)
+    await message.answer(
+        "Я не вижу активной загадки. Возможно, она уже была решена или вы вышли в меню.\nНажмите кнопку ниже, чтобы начать!",
+        reply_markup=main_menu()
+    )
