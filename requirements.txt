@@ -9,3 +9,6 @@ requests
 python-dotenv==1.0.1
 Pillow==10.3.0
 rapidfuzz==3.9.3
+gigachat
+pymorphy3
+
